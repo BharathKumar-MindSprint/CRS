@@ -6,6 +6,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MediatorLiveData
 import androidx.lifecycle.MutableLiveData
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.olam.digital.crs.extension.CrsSkipLogicEvaluator
@@ -16,6 +17,7 @@ import com.olam.digital.crs.extension.postSuccess
 import com.olam.digital.crs.model.AnswerKey
 import com.olam.digital.crs.model.QuestionType
 import com.olam.digital.crs.model.Resource
+import com.olam.digital.crs.model.ResourceState
 import com.olam.digital.crs.model.UIQuestion
 import com.olam.digital.crs.model.UIQuestionUi
 import com.olam.digital.crs.model.mapper.FarmerModuleView
@@ -34,14 +36,40 @@ import com.olam.digital.crs.room.RegionEntity
 import com.olam.digital.crs.room.RespondentEntity
 import com.olam.digital.crs.viewmodel.repo.SurveyRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import timber.log.Timber
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.ObjectInputStream
+import java.io.ObjectOutputStream
+import java.io.Serializable
 import javax.inject.Inject
 
+/**
+ * Snapshot of an in-progress survey, written to disk when the screen goes to the background so the
+ * answers survive Android killing the process (e.g. during an incoming call on a low-memory device).
+ * Kept out of the saved-state Bundle on purpose: base64 signatures would overflow the ~1 MB binder limit.
+ */
+private data class SurveyDraft(
+    val module: FarmerModuleView?,
+    val user: FarmerEntity?,
+    val respondent: RespondentEntity?,
+    val crsProfile: CrsProfileEntity?,
+    val isCrs: Boolean,
+    val contentImageUri: String?,
+    val answers: HashMap<AnswerKey, Any?>,
+    val signatures: HashMap<AnswerKey, String>
+) : Serializable
+
 @HiltViewModel
-class CrsQuestionaryViewModel @Inject constructor(private val repo: SurveyRepository) :
-    ViewModel() {
+class CrsQuestionaryViewModel @Inject constructor(
+    private val repo: SurveyRepository,
+    @ApplicationContext private val appContext: Context,
+    private val savedStateHandle: SavedStateHandle
+) : ViewModel() {
     private val _questions = MutableLiveData<List<UIQuestion>>()
     val questions: LiveData<List<UIQuestion>> = _questions
 
@@ -421,6 +449,68 @@ class CrsQuestionaryViewModel @Inject constructor(private val repo: SurveyReposi
         _answers.value = emptyMap()
         signatureCache.clear()      // ✅ NEW
         pendingTextEdits.clear()    // ✅ also drop any in-flight live edits
+        discardDraft()
+    }
+
+    private val draftFile get() = File(appContext.filesDir, DRAFT_FILE_NAME)
+
+    /** Called when the survey screen stops (call screen, home button, app switch). */
+    fun saveDraft() {
+        commitPendingTextEdits()
+        val answers = _answers.value.orEmpty()
+        if (answers.isEmpty() && signatureCache.isEmpty()) return
+        try {
+            ObjectOutputStream(FileOutputStream(draftFile)).use {
+                it.writeObject(
+                    SurveyDraft(
+                        module = selectedModule.value?.data,
+                        user = selectedUser.value?.data,
+                        respondent = selectedCrsProfiles.value?.data,
+                        crsProfile = selectedCrsProfileData.value?.data,
+                        isCrs = isCrsFragment.value ?: false,
+                        contentImageUri = selectedCrsContentImage.value?.toString(),
+                        answers = HashMap(answers),
+                        signatures = HashMap(signatureCache)
+                    )
+                )
+            }
+            savedStateHandle[KEY_DRAFT_ACTIVE] = true
+        } catch (e: Exception) {
+            Timber.e(e, "Failed to save survey draft")
+        }
+    }
+
+    /** Restores the draft only when Android recreated this ViewModel after killing the process. */
+    private fun restoreDraftIfRecreated() {
+        if (savedStateHandle.get<Boolean>(KEY_DRAFT_ACTIVE) != true) {
+            // Fresh launch: never leak a previous respondent's answers into a new session
+            discardDraft()
+            return
+        }
+        try {
+            val draft = ObjectInputStream(FileInputStream(draftFile)).use { it.readObject() as SurveyDraft }
+            draft.module?.let { selectedModule.value = Resource(ResourceState.SUCCESS, it) }
+            draft.user?.let { selectedUser.value = Resource(ResourceState.SUCCESS, it) }
+            draft.respondent?.let { _selectedCrsProfile.value = Resource(ResourceState.SUCCESS, it) }
+            draft.crsProfile?.let { _selectedCrsProfileStatement.value = Resource(ResourceState.SUCCESS, it) }
+            isCrsFragment.value = draft.isCrs
+            draft.contentImageUri?.let { selectedCrsContentImage.value = Uri.parse(it) }
+            signatureCache.putAll(draft.signatures)
+            _answers.value = draft.answers
+            Timber.d("Restored survey draft with ${draft.answers.size} answers")
+        } catch (e: Exception) {
+            Timber.e(e, "Failed to restore survey draft")
+            discardDraft()
+        }
+    }
+
+    private fun discardDraft() {
+        savedStateHandle[KEY_DRAFT_ACTIVE] = false
+        try {
+            draftFile.delete()
+        } catch (e: Exception) {
+            Timber.e(e, "Failed to delete survey draft")
+        }
     }
 
 
@@ -932,5 +1022,13 @@ class CrsQuestionaryViewModel @Inject constructor(private val repo: SurveyReposi
         }
     }
 
+    // Must stay at the end of the class: runs after every property above has been initialised
+    init {
+        restoreDraftIfRecreated()
+    }
 
+    companion object {
+        private const val DRAFT_FILE_NAME = "crs_survey_draft.ser"
+        private const val KEY_DRAFT_ACTIVE = "crs_survey_draft_active"
+    }
 }

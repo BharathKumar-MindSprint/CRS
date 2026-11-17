@@ -54,8 +54,8 @@ android {
         //noinspection EditedTargetSdkVersion
         targetSdkVersion 35
         multiDexEnabled true
-        versionCode 156
-        versionName "15.4.7"
+        versionCode 157
+        versionName "15.4.8"
 
         javaCompileOptions {
             annotationProcessorOptions {

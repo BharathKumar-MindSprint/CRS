@@ -440,6 +440,7 @@ Ultimately, curiosity is both a personal compass and a collective force. It guid
                                 android:layout_below="@+id/tv_attendeeName"
                                 android:layout_margin="@dimen/margin_10"
                                 android:background="@drawable/ic_signature_bg"
+                                android:saveEnabled="false"
                                 app:penColor="@color/black"
                                 app:penMaxWidth="5dp"
                                 app:penMinWidth="7dp" />

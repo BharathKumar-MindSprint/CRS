@@ -9,6 +9,8 @@ import android.content.pm.PackageManager
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.*
 import android.webkit.MimeTypeMap
 import android.widget.EditText
@@ -143,7 +145,8 @@ class SurveyFragment : Fragment() {
         registerForActivityResult(ActivityResultContracts.TakePicture()) { success: Boolean ->
             Timber.d("Take picture result: success=$success, pendingPhotoQuestionId=$pendingPhotoQuestionId")
             val qId = pendingPhotoQuestionId ?: return@registerForActivityResult
-            if (success) {
+            // Process may have been killed while the camera app was open (e.g. incoming call)
+            if (success && ::currentPhotoFile.isInitialized) {
                 val internalPath = currentPhotoFile.absolutePath
                 Timber.d("Photo saved to internal storage: $internalPath")
                 viewModel.saveAnswer(
@@ -178,6 +181,7 @@ class SurveyFragment : Fragment() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        restorePendingState(savedInstanceState)
         fusedLocation = LocationServices.getFusedLocationProviderClient(requireContext())
         settingsClient = LocationServices.getSettingsClient(requireActivity())
 
@@ -652,7 +656,9 @@ class SurveyFragment : Fragment() {
 
 
     private fun setBlockingLoading(show: Boolean) {
-        binding.mProgress.visibility = if (show) View.VISIBLE else View.GONE
+        // Submit/module results can arrive after the view is gone; binding!! would crash here
+        val b = _binding ?: return
+        b.mProgress.visibility = if (show) View.VISIBLE else View.GONE
         val act = activity ?: return
         if (show) {
             act.window.setFlags(
@@ -706,15 +712,17 @@ class SurveyFragment : Fragment() {
                         )
                     } catch (sie: IntentSender.SendIntentException) {
                         Timber.e(sie, "Settings resolution launch failed")
+                        val ctx = context ?: return@addOnFailureListener
                         Toast.makeText(
-                            requireContext(),
-                            getString(R.string.enable_location_in_settings), Toast.LENGTH_SHORT
+                            ctx,
+                            ctx.getString(R.string.enable_location_in_settings), Toast.LENGTH_SHORT
                         ).show()
                     }
                 } else {
+                    val ctx = context ?: return@addOnFailureListener
                     Toast.makeText(
-                        requireContext(),
-                        getString(R.string.location_is_disabled_please_enable_it),
+                        ctx,
+                        ctx.getString(R.string.location_is_disabled_please_enable_it),
                         Toast.LENGTH_SHORT
                     ).show()
                 }
@@ -761,8 +769,9 @@ class SurveyFragment : Fragment() {
     private fun getSingleFix(qId: Long, index: Int?, repeaterId: Long?) {
         val cts = com.google.android.gms.tasks.CancellationTokenSource()
 
-        // Timeout after 10 seconds
-        binding.recyclerView.postDelayed({
+        // Timeout after 10 seconds. Uses a main-looper Handler, not the binding: this runs from a
+        // location callback that can fire after the view is destroyed (e.g. a call arrives mid-capture).
+        Handler(Looper.getMainLooper()).postDelayed({
             Timber.w("getCurrentLocation timeout; cancelling")
             cts.cancel()
         }, 10_000L)
@@ -774,11 +783,9 @@ class SurveyFragment : Fragment() {
                     viewModel.saveAnswer(qId, repeaterId, index, "${loc.latitude},${loc.longitude}")
                 } else {
                     Timber.w("getCurrentLocation returned null")
-                    Toast.makeText(
-                        requireContext(),
-                        "Unable to capture location",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    context?.let {
+                        Toast.makeText(it, "Unable to capture location", Toast.LENGTH_SHORT).show()
+                    }
                 }
                 pendingLocationQuestionId = null
                 pendingLocationQuestionIdIndex = null
@@ -786,8 +793,9 @@ class SurveyFragment : Fragment() {
             }
             .addOnFailureListener { e ->
                 Timber.e(e, "getCurrentLocation failed")
-                Toast.makeText(requireContext(), "Unable to capture location", Toast.LENGTH_SHORT)
-                    .show()
+                context?.let {
+                    Toast.makeText(it, "Unable to capture location", Toast.LENGTH_SHORT).show()
+                }
                 pendingLocationQuestionId = null
                 pendingLocationQuestionIdIndex = null
                 pendingLocationQuestionIdIndexRepeaterId = null
@@ -819,10 +827,61 @@ class SurveyFragment : Fragment() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // Keep in-flight picker/camera/location targets so their results still land after recreation
+        pendingPhotoQuestionId?.let { outState.putLong(STATE_PENDING_PHOTO_QID, it) }
+        pendingFileQuestionId?.let { outState.putLong(STATE_PENDING_FILE_QID, it) }
+        pendingLocationQuestionId?.let { outState.putLong(STATE_PENDING_LOCATION_QID, it) }
+        pendingLocationQuestionIdIndex?.let { outState.putInt(STATE_PENDING_REPEAT_INDEX, it) }
+        pendingLocationQuestionIdIndexRepeaterId?.let { outState.putLong(STATE_PENDING_REPEATER_ID, it) }
+        if (::currentPhotoFile.isInitialized) {
+            outState.putString(STATE_CURRENT_PHOTO_PATH, currentPhotoFile.absolutePath)
+        }
+    }
+
+    private fun restorePendingState(state: Bundle?) {
+        state ?: return
+        if (state.containsKey(STATE_PENDING_PHOTO_QID)) pendingPhotoQuestionId = state.getLong(STATE_PENDING_PHOTO_QID)
+        if (state.containsKey(STATE_PENDING_FILE_QID)) pendingFileQuestionId = state.getLong(STATE_PENDING_FILE_QID)
+        if (state.containsKey(STATE_PENDING_LOCATION_QID)) pendingLocationQuestionId = state.getLong(STATE_PENDING_LOCATION_QID)
+        if (state.containsKey(STATE_PENDING_REPEAT_INDEX)) pendingLocationQuestionIdIndex = state.getInt(STATE_PENDING_REPEAT_INDEX)
+        if (state.containsKey(STATE_PENDING_REPEATER_ID)) pendingLocationQuestionIdIndexRepeaterId = state.getLong(STATE_PENDING_REPEATER_ID)
+        state.getString(STATE_CURRENT_PHOTO_PATH)?.let { currentPhotoFile = File(it) }
+    }
+
     override fun onDestroyView() {
         binding.recyclerView.viewTreeObserver.removeOnGlobalLayoutListener(layoutListener)
+        // Never leave the activity window untouchable if we leave mid-loading
+        activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
         super.onDestroyView()
-        viewModel.clearAnswers()
+        // Answers are NOT cleared here: the view is destroyed on every configuration change
+        // (rotation, call screen, split-screen, font/dark-mode change) and clearing here wiped the survey.
         _binding = null
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Last guaranteed callback before Android may kill the backgrounded process (incoming call,
+        // camera app, home button): flush the in-progress answers to the on-disk draft.
+        if (activity?.isFinishing != true) viewModel.saveDraft()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        // Drop answers only when the user really leaves the survey (back / exit). Not on rotation, and
+        // not when the system destroys the backgrounded activity to reclaim memory.
+        if (isRemoving || activity?.isFinishing == true) {
+            viewModel.clearAnswers()
+        }
+    }
+
+    companion object {
+        private const val STATE_PENDING_PHOTO_QID = "state_pending_photo_qid"
+        private const val STATE_PENDING_FILE_QID = "state_pending_file_qid"
+        private const val STATE_PENDING_LOCATION_QID = "state_pending_location_qid"
+        private const val STATE_PENDING_REPEAT_INDEX = "state_pending_repeat_index"
+        private const val STATE_PENDING_REPEATER_ID = "state_pending_repeater_id"
+        private const val STATE_CURRENT_PHOTO_PATH = "state_current_photo_path"
     }
 }
