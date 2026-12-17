@@ -1225,8 +1225,8 @@ public class SyncAllTask extends SyncTask {
         if (enumeratorCountryId != 0) {
             inputArgs.put("ENUMERATOR_COUNTRY_ID", enumeratorCountryId);
         }
-
-        okHttpGet(context, IAPIConstants.GET_ALL_QUESTIONNAIRE_DATA_OGA, new Callback() {
+        boolean isCrsSurveyEnabled = Utilities.getBoolFromSharedPrefs(context, "isCrsSurvey", false);
+        okHttpGet(context, (isCrsSurveyEnabled)?IAPIConstants.GET_ALL_QUESTIONNAIRE_DATA_OGA:IAPIConstants.GET_ALL_QUESTIONNAIRE_DATA, new Callback() {
             @Override
             public void onResponse(Call call, final Response postResponse) {
                 try {

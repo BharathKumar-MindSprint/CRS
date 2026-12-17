@@ -54,10 +54,19 @@ class UpdateModuleListsTask extends DatabaseTask {
 
     @Override
     protected String doInBackground(JSONObject... params) {
+        boolean isCrsSurveyEnabled = Utilities.getBoolFromSharedPrefs(context, "isCrsSurvey", false);
 
         // oldmethods(params);
         //new method for oga
-        insertModulesListForOga(params);
+
+        if (isCrsSurveyEnabled)
+        {
+            insertModulesListForOga(params);
+        }
+        else{
+            oldmethods(params);
+        }
+
 
         return null;
     }
